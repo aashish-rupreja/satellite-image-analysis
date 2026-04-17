@@ -8,9 +8,9 @@ from modules.classifier import classify
 from modules.stats import compute_stats
 
 # --- PAGE CONFIG ---
-st.set_page_config(page_title="EcoScan: Satellite Analysis", layout="wide")
+st.set_page_config(page_title="Satellite Image Analysis", layout="wide")
 
-st.title("🛰️ EcoScan: Vegetation & Water Mapping")
+st.title("Vegetation and Water Mapping using Spectral Indices")
 st.markdown("Automated classification using spectral indices for environmental monitoring.")
 st.markdown("---")
 
@@ -24,7 +24,7 @@ st.sidebar.markdown("""
 ### 🗺️ Legend
 - 🟨 **Yellow/Green**: Vegetation
 - 🟦 **Blue**: Water Bodies
-- 🟪 **Dark Purple**: Land / Other
+- 🟪 **Dark Purple**: Other
 """)
 
 # --- STEP 1: UPLOAD ---
@@ -57,7 +57,7 @@ if red_f and nir_f and green_f:
         
         # FIXED: Passing slider values (ndvi_val, ndwi_val) to the classifier
         classified = classify(ndvi, ndwi=ndwi, custom_ndvi=ndvi_val, custom_ndwi=ndwi_val)
-        stats = compute_stats(classified)
+        stats = compute_stats(classified, ndvi)
 
     # --- STEP 3: RESULTS ---
     st.header("2. Analysis Results")
