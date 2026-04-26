@@ -1,27 +1,36 @@
 import rasterio
 import numpy as np
 
+
 def load_band(path):
+    """
+    Load a single raster band, mask no-data and collar pixels,
+    then apply Landsat Collection 2 Level-2 surface reflectance scaling.
+
+    IMPORTANT: no-data masking must happen BEFORE scaling.
+    Applying the L2 formula to a raw no-data DN (e.g. 0 or 65535)
+    produces a fake reflectance value that will never match the
+    original no-data constant, so the mask would silently miss it.
+    """
     with rasterio.open(path) as src:
-        # Using float32 instead of float64 to save 50% memory
+        # Read as float32 (saves 50% RAM vs float64)
         band = src.read(1).astype(np.float32)
-
-        # Landsat Collection 2 Level 2 Scaling (Reflectance = DN * 0.0000275 - 0.2)
-        # Apply only to valid data (non-zero assuming 0 is collar/no-data)
-        valid_data = (band != 0)
-        band[valid_data] = band[valid_data] * 2.75e-5 - 0.2
-
-        # Get no-data value from metadata
         nodata = src.nodata
 
-
+        # --- Step 1: Mask no-data BEFORE scaling ---
         if nodata is not None:
             band[band == nodata] = np.nan
 
-        # Also remove obvious invalid zeros (common in Landsat edges as a collar),
-        # but ONLY if a large portion of the image is 0. Otherwise, we might
-        # be masking out legitimate dark water pixels in Level 1 data.
-        if np.sum(band == 0) > (band.size * 0.5):
+        # --- Step 2: Mask image collar (edge zeros common in Landsat) ---
+        # Only treat zeros as collar if they dominate the image (>50%).
+        # This avoids masking legitimate dark-water pixels in dense scenes.
+        zero_fraction = np.sum(band == 0) / band.size
+        if zero_fraction > 0.5:
             band[band == 0] = np.nan
+
+        # --- Step 3: Apply Landsat C2 L2 Surface Reflectance scaling ---
+        # Formula: SR = DN × 0.0000275 − 0.2  (valid for L2SP products only)
+        valid = ~np.isnan(band)
+        band[valid] = band[valid] * 2.75e-5 - 0.2
 
     return band
