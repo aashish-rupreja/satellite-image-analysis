@@ -11,7 +11,7 @@ from matplotlib.colors import ListedColormap
 
 from config import NDVI_THRESH, NDWI_THRESH, NDBI_THRESH
 from modules.loader import load_band
-from modules.indices import compute_ndvi, compute_ndwi, compute_ndbi
+from modules.indices import compute_ndvi, compute_ndwi, compute_ndbi, compute_evi, compute_mndwi
 from modules.classifier import classify
 from modules.stats import compute_stats
 from modules.adaptive import compute_adaptive_threshold
@@ -21,6 +21,7 @@ from modules.area import calculate_areas
 from modules.comparison import compare_classification_methods
 from modules.insights import generate_insights, generate_change_insights
 from modules.report import generate_pdf_report
+from modules.validation import load_and_align_ground_truth, map_esri_to_project, compute_accuracy_metrics
 
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="Advanced Satellite Analysis", layout="wide")
@@ -56,18 +57,27 @@ analysis_mode = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
+st.sidebar.subheader("🧮 Index Selection")
+veg_index = st.sidebar.selectbox("Vegetation Index", ["NDVI", "EVI"])
+water_index = st.sidebar.selectbox("Water Index", ["NDWI", "MNDWI"])
+
+st.sidebar.markdown("---")
 adaptive_on      = st.sidebar.toggle("Use Adaptive Thresholding", value=False)
 ml_refinement_on = st.sidebar.toggle("Use ML Refinement", value=False)
 
 if not adaptive_on:
     # Default values come from config.py (single source of truth)
-    ndvi_val = st.sidebar.slider("NDVI Threshold (Veg)",   0.0,  1.0, NDVI_THRESH)
-    ndwi_val = st.sidebar.slider("NDWI Threshold (Water)", -1.0, 1.0, NDWI_THRESH)   # full valid range
+    ndvi_val = st.sidebar.slider(f"{veg_index} Threshold",   0.0,  1.0, NDVI_THRESH)
+    ndwi_val = st.sidebar.slider(f"{water_index} Threshold", -1.0, 1.0, NDWI_THRESH)   # full valid range
     ndbi_val = st.sidebar.slider("NDBI Threshold (Urban)", -1.0, 1.0, NDBI_THRESH)
 else:
     ndvi_val, ndwi_val, ndbi_val = NDVI_THRESH, NDWI_THRESH, NDBI_THRESH
 
 confidence_margin = st.sidebar.slider("Confidence Margin", 0.0, 0.2, 0.05)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("🎯 Ground Truth Validation")
+gt_f = st.sidebar.file_uploader("Upload Esri 10m Ground Truth", type=['tif', 'tiff'])
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("""
@@ -102,51 +112,68 @@ def _validate_band_shapes(bands: dict) -> None:
 # ---------------------------------------------------------------------------
 # Helper: write uploaded files to a temp directory, load bands, return indices
 # ---------------------------------------------------------------------------
-def process_image_set(red_f, nir_f, green_f, swir_f, sub_tag=""):
+@st.cache_data(max_entries=2, show_spinner=False)
+def process_image_set(blue_f, green_f, red_f, nir_f, swir_f, sub_tag=""):
     """
     Save uploaded band files to an OS-managed temp directory, load them with
     rasterio, compute spectral indices, then release raw band memory.
-
-    Using tempfile.TemporaryDirectory() ensures:
-    - Files are placed in the OS temp folder (not the project CWD)
-    - Multiple concurrent Streamlit sessions don't overwrite each other
-    - Cleanup is automatic even if an exception is raised mid-way
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         paths = {
+            "blue": os.path.join(tmpdir, f"blue_{sub_tag}.tif"),
+            "green":os.path.join(tmpdir, f"green_{sub_tag}.tif"),
             "red":  os.path.join(tmpdir, f"red_{sub_tag}.tif"),
             "nir":  os.path.join(tmpdir, f"nir_{sub_tag}.tif"),
-            "green":os.path.join(tmpdir, f"green_{sub_tag}.tif"),
             "swir": os.path.join(tmpdir, f"swir_{sub_tag}.tif"),
         }
-        for key, f_obj in zip(paths, [red_f, nir_f, green_f, swir_f]):
+        for key, f_obj in zip(paths, [blue_f, green_f, red_f, nir_f, swir_f]):
             with open(paths[key], "wb") as fh:
                 fh.write(f_obj.getbuffer())
 
+        blue  = load_band(paths["blue"])
+        green = load_band(paths["green"])
         red   = load_band(paths["red"])
         nir   = load_band(paths["nir"])
-        green = load_band(paths["green"])
         swir  = load_band(paths["swir"])
-    # Temp directory and all .tif files are automatically deleted here
+
+        import rasterio
+        with rasterio.open(paths["red"]) as src:
+            ref_shape = src.shape
+            ref_transform = src.transform
+            ref_crs = src.crs
 
     # Validate all bands share the same spatial dimensions
-    _validate_band_shapes({"RED": red, "NIR": nir, "GREEN": green, "SWIR": swir})
+    _validate_band_shapes({"BLUE": blue, "GREEN": green, "RED": red, "NIR": nir, "SWIR": swir})
 
     ndvi = compute_ndvi(nir, red)
+    evi  = compute_evi(nir, red, blue)
     ndwi = compute_ndwi(green, nir)
+    mndwi = compute_mndwi(green, swir)
     ndbi = compute_ndbi(swir, nir)
 
     # Free raw band arrays immediately — indices are all we need downstream
-    del red, nir, green, swir
+    del blue, green, red, nir, swir
     gc.collect()
 
-    return ndvi, ndwi, ndbi
+    return ndvi, evi, ndwi, mndwi, ndbi, ref_shape, ref_transform, ref_crs
+
+@st.cache_data(max_entries=2, show_spinner=False)
+def process_ground_truth(gt_file, ref_shape, _ref_transform, _ref_crs):
+    """Saves GT to temp file, aligns it to Landsat grid, and maps classes."""
+    with tempfile.TemporaryDirectory() as v_tmpdir:
+        gt_path = os.path.join(v_tmpdir, "gt.tif")
+        with open(gt_path, "wb") as f:
+            f.write(gt_file.getbuffer())
+        
+        aligned_gt = load_and_align_ground_truth(gt_path, ref_shape, _ref_transform, _ref_crs)
+        return map_esri_to_project(aligned_gt)
 
 
 # ---------------------------------------------------------------------------
 # Core analysis: thresholding → optional ML refinement → stats
 # ---------------------------------------------------------------------------
-def run_analysis(ndvi, ndwi, ndbi, n_thresh, w_thresh, b_thresh):
+@st.cache_data(max_entries=5, show_spinner=False)
+def run_analysis(ndvi, ndwi, ndbi, n_thresh, w_thresh, b_thresh, ml_refinement_on, confidence_margin):
     """Classify, optionally refine with RF, and compute statistics."""
     classified, confidence = classify(
         ndvi, ndwi=ndwi, ndbi=ndbi,
@@ -164,26 +191,34 @@ def run_analysis(ndvi, ndwi, ndbi, n_thresh, w_thresh, b_thresh):
 
     return classified, confidence, refined, stats
 
+@st.cache_data(max_entries=2, show_spinner=False)
+def get_cached_pdf_report(classified_arr, ndvi_arr, ndbi_arr, stats_dict, areas_dict, comp_df, insights_list, _cmap):
+    return generate_pdf_report(classified_arr, ndvi_arr, ndbi_arr, stats_dict, areas_dict, comp_df, insights_list, _cmap)
+
 
 # ===========================================================================
 # MAIN LOGIC — mode routing
 # ===========================================================================
 if analysis_mode == "Single Image Analysis":
     st.header("1. Upload Spectral Bands")
-    col1, col2, col3, col4 = st.columns(4)
-    with col1: red_f   = st.file_uploader("RED (B4) Band",  type=['tif', 'tiff'])
-    with col2: nir_f   = st.file_uploader("NIR (B5) Band",  type=['tif', 'tiff'])
-    with col3: green_f = st.file_uploader("GREEN (B3) Band", type=['tif', 'tiff'])
-    with col4: swir_f  = st.file_uploader("SWIR (B6) Band", type=['tif', 'tiff'])
+    col1, col2, col3, col4, col5 = st.columns(5)
+    with col1: blue_f  = st.file_uploader("BLUE (B2)", type=['tif', 'tiff'])
+    with col2: green_f = st.file_uploader("GREEN (B3)", type=['tif', 'tiff'])
+    with col3: red_f   = st.file_uploader("RED (B4)",  type=['tif', 'tiff'])
+    with col4: nir_f   = st.file_uploader("NIR (B5)",  type=['tif', 'tiff'])
+    with col5: swir_f  = st.file_uploader("SWIR (B6)", type=['tif', 'tiff'])
 
-    if red_f and nir_f and green_f and swir_f:
+    if blue_f and green_f and red_f and nir_f and swir_f:
         try:
             with st.spinner("Analyzing spectral signatures..."):
-                ndvi, ndwi, ndbi = process_image_set(red_f, nir_f, green_f, swir_f)
+                ndvi, evi, ndwi, mndwi, ndbi, ref_shape, ref_transform, ref_crs = process_image_set(blue_f, green_f, red_f, nir_f, swir_f)
+
+                selected_veg = evi if veg_index == "EVI" else ndvi
+                selected_water = mndwi if water_index == "MNDWI" else ndwi
 
                 # Dynamic thresholds (adaptive) or manual (slider)
-                n_thresh = compute_adaptive_threshold(ndvi, default_threshold=0.2, min_val=0.1, max_val=0.4)
-                w_thresh = compute_adaptive_threshold(ndwi, default_threshold=0.25, min_val=0.25, max_val=0.5)
+                n_thresh = compute_adaptive_threshold(selected_veg, default_threshold=0.2, min_val=0.1, max_val=0.4)
+                w_thresh = compute_adaptive_threshold(selected_water, default_threshold=0.25, min_val=0.25, max_val=0.5)
                 b_thresh = compute_adaptive_threshold(ndbi, default_threshold=0.05, min_val=0.0, max_val=0.2)
 
                 if not adaptive_on:
@@ -192,18 +227,26 @@ if analysis_mode == "Single Image Analysis":
                 # Sidebar diagnostics
                 st.sidebar.markdown("---")
                 st.sidebar.subheader("🔍 Scene Diagnostics")
-                st.sidebar.info(f"NDVI Threshold: {n_thresh:.3f}")
-                st.sidebar.info(f"NDWI Threshold: {w_thresh:.3f}")
+                st.sidebar.info(f"{veg_index} Threshold: {n_thresh:.3f}")
+                st.sidebar.info(f"{water_index} Threshold: {w_thresh:.3f}")
                 st.sidebar.info(f"NDBI Threshold: {b_thresh:.3f}")
-                st.sidebar.write(f"**Mean NDVI:** {np.nanmean(ndvi):.3f}")
-                st.sidebar.write(f"**Mean NDWI:** {np.nanmean(ndwi):.3f}")
+                st.sidebar.write(f"**Mean {veg_index}:** {np.nanmean(selected_veg):.3f}")
+                st.sidebar.write(f"**Mean {water_index}:** {np.nanmean(selected_water):.3f}")
                 st.sidebar.write(f"**Mean NDBI:** {np.nanmean(ndbi):.3f}")
 
                 classified, confidence, refined, stats = run_analysis(
-                    ndvi, ndwi, ndbi, n_thresh, w_thresh, b_thresh
+                    selected_veg, selected_water, ndbi, n_thresh, w_thresh, b_thresh, ml_refinement_on, confidence_margin
                 )
-                areas   = calculate_areas(refined if ml_refinement_on else classified, ndvi)
+                areas   = calculate_areas(refined if ml_refinement_on else classified, selected_veg)
                 insights = generate_insights(stats, areas)
+
+                # --- PHASE 2: VALIDATION ---
+                val_metrics = None
+                if gt_f is not None:
+                    with st.spinner("Aligning Ground Truth and computing accuracy..."):
+                        mapped_gt = process_ground_truth(gt_f, ref_shape, ref_transform, ref_crs)
+                        final_class = refined if ml_refinement_on else classified
+                        val_metrics = compute_accuracy_metrics(final_class, mapped_gt, selected_veg)
 
                 water_count = np.sum((refined if ml_refinement_on else classified) == 2)
                 st.sidebar.write(f"**Water Pixels:** {water_count:,}")
@@ -261,6 +304,26 @@ if analysis_mode == "Single Image Analysis":
             elif ml_refinement_on:
                 st.info("💡 Enable 'Method Comparison' in sidebar to see performance table.")
 
+        if val_metrics is not None:
+            st.markdown("---")
+            st.subheader("✅ Accuracy Validation (vs Esri Ground Truth)")
+            v1, v2 = st.columns(2)
+            with v1:
+                st.metric("Overall Accuracy", f"{val_metrics['Overall Accuracy']:.2f}%")
+                st.metric("Kappa Coefficient", f"{val_metrics['Kappa Coefficient']:.4f}")
+                st.write(f"*Evaluated on {val_metrics['Valid Pixels Evaluated']:,} valid pixels*")
+            with v2:
+                st.write("**Confusion Matrix**")
+                cm_df = pd.DataFrame(
+                    val_metrics['Confusion Matrix'],
+                    index=["Actual Veg", "Actual Water", "Actual Urban", "Actual Barren"],
+                    columns=["Pred Veg", "Pred Water", "Pred Urban", "Pred Barren"]
+                )
+                st.dataframe(cm_df)
+        elif gt_f is not None:
+            st.markdown("---")
+            st.error("❌ **Validation Failed:** The uploaded Ground Truth file does not geographically overlap with the Landsat imagery. Please ensure you downloaded the correct geographic tile.")
+
         st.markdown("---")
         c1, c2 = st.columns([2, 1])
         with c1:
@@ -269,11 +332,12 @@ if analysis_mode == "Single Image Analysis":
                 st.info(insight)
         with c2:
             st.subheader("📄 Report Generation")
-            if st.button("Generate PDF Report"):
-                report_buf = generate_pdf_report(
-                    refined if ml_refinement_on else classified,
-                    ndvi, ndbi, stats, areas, comparison_df, insights, class_cmap
-                )
+            if st.checkbox("Enable PDF Generation"):
+                with st.spinner("Generating PDF..."):
+                    report_buf = get_cached_pdf_report(
+                        refined if ml_refinement_on else classified,
+                        selected_veg, ndbi, stats, areas, comparison_df, insights, class_cmap
+                    )
                 st.download_button(
                     label="📥 Download Report",
                     data=report_buf,
@@ -285,16 +349,16 @@ if analysis_mode == "Single Image Analysis":
         st.subheader("3. Spectral Indices")
         idx1, idx2, idx3 = st.columns(3)
         with idx1:
-            st.write("**NDVI (Vegetation)**")
+            st.write(f"**{veg_index} (Vegetation)**")
             fig_n, ax_n = plt.subplots()
-            ax_n.imshow(ndvi, cmap='RdYlGn', vmin=-1.0, vmax=1.0)
+            ax_n.imshow(selected_veg, cmap='RdYlGn', vmin=-1.0, vmax=1.0)
             ax_n.axis('off')
             st.pyplot(fig_n)
             plt.close(fig_n)
         with idx2:
-            st.write("**NDWI (Water)**")
+            st.write(f"**{water_index} (Water)**")
             fig_w, ax_w = plt.subplots()
-            ax_w.imshow(ndwi, cmap='Blues', vmin=-1.0, vmax=1.0)
+            ax_w.imshow(selected_water, cmap='Blues', vmin=-1.0, vmax=1.0)
             ax_w.axis('off')
             st.pyplot(fig_w)
             plt.close(fig_w)
@@ -313,52 +377,60 @@ elif analysis_mode == "Time-Series Change Detection":
     t_past, t_recent = st.tabs(["Past (Set A)", "Recent (Set B)"])
 
     with t_past:
-        pa_col1, pa_col2, pa_col3, pa_col4 = st.columns(4)
-        p_red_f   = pa_col1.file_uploader("Past RED",   type=['tif', 'tiff'])
-        p_nir_f   = pa_col2.file_uploader("Past NIR",   type=['tif', 'tiff'])
-        p_green_f = pa_col3.file_uploader("Past GREEN", type=['tif', 'tiff'])
-        p_swir_f  = pa_col4.file_uploader("Past SWIR",  type=['tif', 'tiff'])
+        pa_col1, pa_col2, pa_col3, pa_col4, pa_col5 = st.columns(5)
+        p_blue_f  = pa_col1.file_uploader("Past BLUE",   type=['tif', 'tiff'])
+        p_green_f = pa_col2.file_uploader("Past GREEN", type=['tif', 'tiff'])
+        p_red_f   = pa_col3.file_uploader("Past RED",   type=['tif', 'tiff'])
+        p_nir_f   = pa_col4.file_uploader("Past NIR",   type=['tif', 'tiff'])
+        p_swir_f  = pa_col5.file_uploader("Past SWIR",  type=['tif', 'tiff'])
 
     with t_recent:
-        re_col1, re_col2, re_col3, re_col4 = st.columns(4)
-        r_red_f   = re_col1.file_uploader("Recent RED",   type=['tif', 'tiff'])
-        r_nir_f   = re_col2.file_uploader("Recent NIR",   type=['tif', 'tiff'])
-        r_green_f = re_col3.file_uploader("Recent GREEN", type=['tif', 'tiff'])
-        r_swir_f  = re_col4.file_uploader("Recent SWIR",  type=['tif', 'tiff'])
+        re_col1, re_col2, re_col3, re_col4, re_col5 = st.columns(5)
+        r_blue_f  = re_col1.file_uploader("Recent BLUE",   type=['tif', 'tiff'])
+        r_green_f = re_col2.file_uploader("Recent GREEN", type=['tif', 'tiff'])
+        r_red_f   = re_col3.file_uploader("Recent RED",   type=['tif', 'tiff'])
+        r_nir_f   = re_col4.file_uploader("Recent NIR",   type=['tif', 'tiff'])
+        r_swir_f  = re_col5.file_uploader("Recent SWIR",  type=['tif', 'tiff'])
 
-    if (p_red_f and p_nir_f and p_green_f and p_swir_f and
-            r_red_f and r_nir_f and r_green_f and r_swir_f):
+    if (p_blue_f and p_green_f and p_red_f and p_nir_f and p_swir_f and
+            r_blue_f and r_green_f and r_red_f and r_nir_f and r_swir_f):
         try:
             with st.spinner("Analyzing changes..."):
                 # Process Past
-                p_ndvi, p_ndwi, p_ndbi = process_image_set(
-                    p_red_f, p_nir_f, p_green_f, p_swir_f, "past"
+                p_ndvi, p_evi, p_ndwi, p_mndwi, p_ndbi, _, _, _ = process_image_set(
+                    p_blue_f, p_green_f, p_red_f, p_nir_f, p_swir_f, "past"
                 )
-                p_n_thresh = compute_adaptive_threshold(p_ndvi, default_threshold=0.3) if adaptive_on else ndvi_val
-                p_w_thresh = compute_adaptive_threshold(p_ndwi, default_threshold=0.3, min_val=0.25) if adaptive_on else ndwi_val  # was: ndvi_val (bug)
+                p_selected_veg = p_evi if veg_index == "EVI" else p_ndvi
+                p_selected_water = p_mndwi if water_index == "MNDWI" else p_ndwi
+                
+                p_n_thresh = compute_adaptive_threshold(p_selected_veg, default_threshold=0.3) if adaptive_on else ndvi_val
+                p_w_thresh = compute_adaptive_threshold(p_selected_water, default_threshold=0.3, min_val=0.25) if adaptive_on else ndwi_val
                 p_b_thresh = compute_adaptive_threshold(p_ndbi, default_threshold=0.1) if adaptive_on else ndbi_val
-                _, _, _, p_stats = run_analysis(p_ndvi, p_ndwi, p_ndbi, p_n_thresh, p_w_thresh, p_b_thresh)
+                _, _, _, p_stats = run_analysis(p_selected_veg, p_selected_water, p_ndbi, p_n_thresh, p_w_thresh, p_b_thresh, ml_refinement_on, confidence_margin)
 
                 # Process Recent
-                r_ndvi, r_ndwi, r_ndbi = process_image_set(
-                    r_red_f, r_nir_f, r_green_f, r_swir_f, "recent"
+                r_ndvi, r_evi, r_ndwi, r_mndwi, r_ndbi, _, _, _ = process_image_set(
+                    r_blue_f, r_green_f, r_red_f, r_nir_f, r_swir_f, "recent"
                 )
-                r_n_thresh = compute_adaptive_threshold(r_ndvi, default_threshold=0.3) if adaptive_on else ndvi_val
-                r_w_thresh = compute_adaptive_threshold(r_ndwi, default_threshold=0.3, min_val=0.25) if adaptive_on else ndwi_val  # was: ndvi_val (bug)
+                r_selected_veg = r_evi if veg_index == "EVI" else r_ndvi
+                r_selected_water = r_mndwi if water_index == "MNDWI" else r_ndwi
+                
+                r_n_thresh = compute_adaptive_threshold(r_selected_veg, default_threshold=0.3) if adaptive_on else ndvi_val
+                r_w_thresh = compute_adaptive_threshold(r_selected_water, default_threshold=0.3, min_val=0.25) if adaptive_on else ndwi_val
                 r_b_thresh = compute_adaptive_threshold(r_ndbi, default_threshold=0.1) if adaptive_on else ndbi_val
-                _, _, _, r_stats = run_analysis(r_ndvi, r_ndwi, r_ndbi, r_n_thresh, r_w_thresh, r_b_thresh)
+                _, _, _, r_stats = run_analysis(r_selected_veg, r_selected_water, r_ndbi, r_n_thresh, r_w_thresh, r_b_thresh, ml_refinement_on, confidence_margin)
 
                 # Spatial alignment check
-                if p_ndvi.shape != r_ndvi.shape:
+                if p_selected_veg.shape != r_selected_veg.shape:
                     st.error(
-                        f"❌ Spatial mismatch: Past scene is {p_ndvi.shape}, "
-                        f"Recent scene is {r_ndvi.shape}. "
+                        f"❌ Spatial mismatch: Past scene is {p_selected_veg.shape}, "
+                        f"Recent scene is {r_selected_veg.shape}. "
                         "Both scenes must cover the same area at the same resolution."
                     )
                     st.stop()
 
                 changes   = compare_time_series(p_stats, r_stats)
-                diff_map  = get_difference_map(p_ndvi, r_ndvi)
+                diff_map  = get_difference_map(p_selected_veg, r_selected_veg)
                 c_insights = generate_change_insights(p_stats, r_stats)
 
         except ValueError as ve:
