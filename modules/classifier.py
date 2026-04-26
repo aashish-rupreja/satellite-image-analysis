@@ -3,7 +3,7 @@ from scipy.ndimage import median_filter, binary_dilation, label
 
 
 def classify(ndvi, ndwi=None, ndbi=None, custom_ndvi=0.2, custom_ndwi=0.25,
-             custom_ndbi=0.05, confidence_margin=0.05):
+             custom_ndbi=0.05, confidence_margin=0.05, true_ndwi=None):
     """
     Multi-class land cover classifier using spectral indices.
 
@@ -37,7 +37,12 @@ def classify(ndvi, ndwi=None, ndbi=None, custom_ndvi=0.2, custom_ndwi=0.25,
     if ndwi is not None:
         primary_water   = (ndwi > custom_ndwi) & valid
         secondary_water = (ndwi > 0.1) & (ndvi < 0.1) & valid
-        water_mask = primary_water | secondary_water
+        
+        tertiary_water = np.zeros(ndvi.shape, dtype=bool)
+        if true_ndwi is not None:
+            tertiary_water = (true_ndwi > 0.0) & (ndvi < 0.1) & valid
+
+        water_mask = primary_water | secondary_water | tertiary_water
 
         # Morphological dilation: connect narrow rivers / coastline segments
         water_mask = binary_dilation(water_mask, iterations=1)
@@ -60,8 +65,9 @@ def classify(ndvi, ndwi=None, ndbi=None, custom_ndvi=0.2, custom_ndwi=0.25,
     # ------------------------------------------------------------------
     # 3. Urban / built-up
     # ------------------------------------------------------------------
+    # Deep water can have artificially high NDBI. Urban rarely has NDVI < -0.1.
     is_urban = (
-        (ndbi > custom_ndbi) & valid
+        (ndbi > custom_ndbi) & (ndvi > -0.1) & valid
         if ndbi is not None
         else np.zeros(ndvi.shape, dtype=bool)
     )

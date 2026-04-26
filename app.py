@@ -21,6 +21,7 @@ from modules.area import calculate_areas
 from modules.comparison import compare_classification_methods
 from modules.insights import generate_insights, generate_change_insights
 from modules.report import generate_pdf_report
+from modules.export import export_to_geotiff
 from modules.validation import load_and_align_ground_truth, map_esri_to_project, compute_accuracy_metrics
 
 # --- PAGE CONFIG ---
@@ -126,9 +127,31 @@ def process_image_set(blue_f, green_f, red_f, nir_f, swir_f, sub_tag=""):
             "nir":  os.path.join(tmpdir, f"nir_{sub_tag}.tif"),
             "swir": os.path.join(tmpdir, f"swir_{sub_tag}.tif"),
         }
-        for key, f_obj in zip(paths, [blue_f, green_f, red_f, nir_f, swir_f]):
+        # Auto-detect based on filename to prevent user upload errors
+        # If the user drags B4 into the BLUE slot by mistake, we catch it!
+        files_list = [blue_f, green_f, red_f, nir_f, swir_f]
+        mapped_files = {}
+        
+        for f in files_list:
+            name = f.name.upper()
+            if "_B2" in name or "B2.TIF" in name: mapped_files["blue"] = f
+            elif "_B3" in name or "B3.TIF" in name: mapped_files["green"] = f
+            elif "_B4" in name or "B4.TIF" in name: mapped_files["red"] = f
+            elif "_B5" in name or "B5.TIF" in name: mapped_files["nir"] = f
+            elif "_B6" in name or "B6.TIF" in name: mapped_files["swir"] = f
+            elif "_B7" in name or "B7.TIF" in name: 
+                if "swir" not in mapped_files: mapped_files["swir"] = f
+                
+        # If auto-detect fails (e.g. files were renamed to 'band1.tif'), fallback to positional order
+        if len(mapped_files) < 5:
+            mapped_files = {
+                "blue": blue_f, "green": green_f, "red": red_f, 
+                "nir": nir_f, "swir": swir_f
+            }
+
+        for key in paths:
             with open(paths[key], "wb") as fh:
-                fh.write(f_obj.getbuffer())
+                fh.write(mapped_files[key].getbuffer())
 
         blue  = load_band(paths["blue"])
         green = load_band(paths["green"])
@@ -173,12 +196,12 @@ def process_ground_truth(gt_file, ref_shape, _ref_transform, _ref_crs):
 # Core analysis: thresholding → optional ML refinement → stats
 # ---------------------------------------------------------------------------
 @st.cache_data(max_entries=5, show_spinner=False)
-def run_analysis(ndvi, ndwi, ndbi, n_thresh, w_thresh, b_thresh, ml_refinement_on, confidence_margin):
+def run_analysis(ndvi, ndwi, ndbi, n_thresh, w_thresh, b_thresh, ml_refinement_on, confidence_margin, true_ndwi=None):
     """Classify, optionally refine with RF, and compute statistics."""
     classified, confidence = classify(
         ndvi, ndwi=ndwi, ndbi=ndbi,
         custom_ndvi=n_thresh, custom_ndwi=w_thresh, custom_ndbi=b_thresh,
-        confidence_margin=confidence_margin
+        confidence_margin=confidence_margin, true_ndwi=true_ndwi
     )
 
     refined = None
@@ -194,6 +217,10 @@ def run_analysis(ndvi, ndwi, ndbi, n_thresh, w_thresh, b_thresh, ml_refinement_o
 @st.cache_data(max_entries=2, show_spinner=False)
 def get_cached_pdf_report(classified_arr, ndvi_arr, ndbi_arr, stats_dict, areas_dict, comp_df, insights_list, _cmap):
     return generate_pdf_report(classified_arr, ndvi_arr, ndbi_arr, stats_dict, areas_dict, comp_df, insights_list, _cmap)
+
+@st.cache_data(max_entries=2, show_spinner=False)
+def get_cached_geotiff(classified_arr, _transform, _crs):
+    return export_to_geotiff(classified_arr, _transform, _crs)
 
 
 # ===========================================================================
@@ -235,7 +262,7 @@ if analysis_mode == "Single Image Analysis":
                 st.sidebar.write(f"**Mean NDBI:** {np.nanmean(ndbi):.3f}")
 
                 classified, confidence, refined, stats = run_analysis(
-                    selected_veg, selected_water, ndbi, n_thresh, w_thresh, b_thresh, ml_refinement_on, confidence_margin
+                    selected_veg, selected_water, ndbi, n_thresh, w_thresh, b_thresh, ml_refinement_on, confidence_margin, true_ndwi=ndwi
                 )
                 areas   = calculate_areas(refined if ml_refinement_on else classified, selected_veg)
                 insights = generate_insights(stats, areas)
@@ -331,7 +358,7 @@ if analysis_mode == "Single Image Analysis":
             for insight in insights:
                 st.info(insight)
         with c2:
-            st.subheader("📄 Report Generation")
+            st.subheader("📄 Export Results")
             if st.checkbox("Enable PDF Generation"):
                 with st.spinner("Generating PDF..."):
                     report_buf = get_cached_pdf_report(
@@ -339,10 +366,24 @@ if analysis_mode == "Single Image Analysis":
                         selected_veg, ndbi, stats, areas, comparison_df, insights, class_cmap
                     )
                 st.download_button(
-                    label="📥 Download Report",
+                    label="📥 Download PDF Report",
                     data=report_buf,
                     file_name="satellite_analysis_report.pdf",
                     mime="application/pdf"
+                )
+                
+            if st.checkbox("Enable GeoTIFF Export"):
+                with st.spinner("Preparing GeoTIFF..."):
+                    tiff_buf = get_cached_geotiff(
+                        refined if ml_refinement_on else classified, 
+                        ref_transform, 
+                        ref_crs
+                    )
+                st.download_button(
+                    label="📥 Download GeoTIFF Map",
+                    data=tiff_buf,
+                    file_name="classified_map.tif",
+                    mime="image/tiff"
                 )
 
         st.markdown("---")
@@ -406,7 +447,7 @@ elif analysis_mode == "Time-Series Change Detection":
                 p_n_thresh = compute_adaptive_threshold(p_selected_veg, default_threshold=0.3) if adaptive_on else ndvi_val
                 p_w_thresh = compute_adaptive_threshold(p_selected_water, default_threshold=0.3, min_val=0.25) if adaptive_on else ndwi_val
                 p_b_thresh = compute_adaptive_threshold(p_ndbi, default_threshold=0.1) if adaptive_on else ndbi_val
-                _, _, _, p_stats = run_analysis(p_selected_veg, p_selected_water, p_ndbi, p_n_thresh, p_w_thresh, p_b_thresh, ml_refinement_on, confidence_margin)
+                _, _, _, p_stats = run_analysis(p_selected_veg, p_selected_water, p_ndbi, p_n_thresh, p_w_thresh, p_b_thresh, ml_refinement_on, confidence_margin, true_ndwi=p_ndwi)
 
                 # Process Recent
                 r_ndvi, r_evi, r_ndwi, r_mndwi, r_ndbi, _, _, _ = process_image_set(
@@ -418,7 +459,7 @@ elif analysis_mode == "Time-Series Change Detection":
                 r_n_thresh = compute_adaptive_threshold(r_selected_veg, default_threshold=0.3) if adaptive_on else ndvi_val
                 r_w_thresh = compute_adaptive_threshold(r_selected_water, default_threshold=0.3, min_val=0.25) if adaptive_on else ndwi_val
                 r_b_thresh = compute_adaptive_threshold(r_ndbi, default_threshold=0.1) if adaptive_on else ndbi_val
-                _, _, _, r_stats = run_analysis(r_selected_veg, r_selected_water, r_ndbi, r_n_thresh, r_w_thresh, r_b_thresh, ml_refinement_on, confidence_margin)
+                _, _, _, r_stats = run_analysis(r_selected_veg, r_selected_water, r_ndbi, r_n_thresh, r_w_thresh, r_b_thresh, ml_refinement_on, confidence_margin, true_ndwi=r_ndwi)
 
                 # Spatial alignment check
                 if p_selected_veg.shape != r_selected_veg.shape:
