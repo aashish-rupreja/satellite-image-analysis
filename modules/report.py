@@ -48,17 +48,36 @@ def generate_pdf_report(
         plt.close(fig)
         
         # Page 2: Comparison and Insights
-        fig2, (ax_table, ax_text) = plt.subplots(2, 1, figsize=(11.69, 8.27), gridspec_kw={'height_ratios': [1, 2]})
+        fig2, (ax_table, ax_text) = plt.subplots(
+            2, 1, figsize=(11.69, 8.27), gridspec_kw={'height_ratios': [1, 2]}
+        )
         fig2.suptitle("Technical Specs & Insights", fontsize=16, fontweight='bold')
-        
+
         # Method Comparison Table
         ax_table.axis('tight')
         ax_table.axis('off')
-        table = ax_table.table(cellText=comparison_df.values, colLabels=comparison_df.columns, loc='center', cellLoc='center')
-        table.auto_set_font_size(False)
-        table.set_fontsize(10)
-        table.scale(1, 1.5)
-        ax_table.set_title("Method Comparison", pad=20)
+        if comparison_df is not None and not comparison_df.empty:
+            table = ax_table.table(
+                cellText=comparison_df.values,
+                colLabels=comparison_df.columns,
+                loc='center',
+                cellLoc='center'
+            )
+            table.auto_set_font_size(False)
+            table.set_fontsize(10)
+            table.scale(1, 1.5)
+            ax_table.set_title("Method Comparison", pad=20)
+        else:
+            ax_table.text(
+                0.5, 0.5,
+                "Method Comparison was not enabled.\n"
+                "Toggle 'Enable Method Comparison' in the sidebar and re-generate the report.",
+                ha='center', va='center',
+                transform=ax_table.transAxes,
+                fontsize=11, style='italic', color='#555555'
+            )
+            ax_table.set_title("Method Comparison (Not Available)", pad=20)
+
         
         # Insights Text
         ax_text.axis('off')
