@@ -1,0 +1,15 @@
+[theme]
+# Primary accent color (Neon Cyan)
+primaryColor = "#00E5FF"
+
+# Main background color (Deep Navy/Space Black)
+backgroundColor = "#0A0E17"
+
+# Secondary background for sidebar and widgets
+secondaryBackgroundColor = "#121A2F"
+
+# Text color
+textColor = "#E2E8F0"
+
+# Font family
+font = "sans serif"

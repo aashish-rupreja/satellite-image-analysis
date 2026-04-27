@@ -22,6 +22,8 @@ from modules.comparison import compare_classification_methods
 from modules.insights import generate_insights, generate_change_insights
 from modules.report import generate_pdf_report
 from modules.export import export_to_geotiff
+from modules.mapping import generate_interactive_map, generate_continuous_map
+from streamlit_folium import st_folium
 from modules.validation import load_and_align_ground_truth, map_esri_to_project, compute_accuracy_metrics
 
 # --- PAGE CONFIG ---
@@ -30,17 +32,29 @@ st.set_page_config(page_title="Advanced Satellite Analysis", layout="wide")
 # Colormap: 0=Other (Dark), 1=Veg (Green), 2=Water (Blue), 3=Urban (Red), 4=Barren (Brown)
 class_cmap = ListedColormap(['#1a1a1a', '#2ca02c', '#1f77b4', '#d62728', '#a0522d'])
 
-# --- CUSTOM CSS ---
+# --- CUSTOM CSS & THEMING ---
 st.markdown("""
     <style>
-    .main {
-        background-color: #0e1117;
-        color: #ffffff;
+    @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;600;700&display=swap');
+    
+    html, body, [class*="css"]  {
+        font-family: 'Space Grotesk', sans-serif;
     }
+    
     .stMetric {
-        background-color: #1e2130;
-        padding: 10px;
-        border-radius: 10px;
+        background: rgba(18, 26, 47, 0.6);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        padding: 15px;
+        border-radius: 12px;
+        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+    }
+    
+    /* Make the interactive map container look sleeker */
+    iframe {
+        border-radius: 12px;
+        box-shadow: 0 4px 15px rgba(0, 0, 0, 0.5);
     }
     </style>
     """, unsafe_allow_html=True)
@@ -76,9 +90,7 @@ else:
 
 confidence_margin = st.sidebar.slider("Confidence Margin", 0.0, 0.2, 0.05)
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("🎯 Ground Truth Validation")
-gt_f = st.sidebar.file_uploader("Upload Esri 10m Ground Truth", type=['tif', 'tiff'])
+gt_f = None
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("""
@@ -227,15 +239,18 @@ def get_cached_geotiff(classified_arr, _transform, _crs):
 # MAIN LOGIC — mode routing
 # ===========================================================================
 if analysis_mode == "Single Image Analysis":
-    st.header("1. Upload Spectral Bands")
-    col1, col2, col3, col4, col5 = st.columns(5)
+    st.header("1. Upload Imagery & Ground Truth")
+    col1, col2, col3 = st.columns(3)
     with col1: blue_f  = st.file_uploader("BLUE (B2)", type=['tif', 'tiff'])
     with col2: green_f = st.file_uploader("GREEN (B3)", type=['tif', 'tiff'])
     with col3: red_f   = st.file_uploader("RED (B4)",  type=['tif', 'tiff'])
+    
+    col4, col5, col6 = st.columns(3)
     with col4: nir_f   = st.file_uploader("NIR (B5)",  type=['tif', 'tiff'])
     with col5: swir_f  = st.file_uploader("SWIR (B6)", type=['tif', 'tiff'])
+    with col6: gt_f    = st.file_uploader("Esri 10m Ground Truth (Mandatory)", type=['tif', 'tiff'])
 
-    if blue_f and green_f and red_f and nir_f and swir_f:
+    if blue_f and green_f and red_f and nir_f and swir_f and gt_f:
         try:
             with st.spinner("Analyzing spectral signatures..."):
                 ndvi, evi, ndwi, mndwi, ndbi, ref_shape, ref_transform, ref_crs = process_image_set(blue_f, green_f, red_f, nir_f, swir_f)
@@ -301,12 +316,21 @@ if analysis_mode == "Single Image Analysis":
 
         res_col1, res_col2 = st.columns(2)
         with res_col1:
-            st.subheader("🖼️ Classified Map")
-            fig, ax = plt.subplots(figsize=(10, 8))
-            ax.imshow(refined if ml_refinement_on else classified, cmap=class_cmap)
-            ax.axis('off')
-            st.pyplot(fig)
-            plt.close(fig)
+            st.subheader("🗺️ Interactive Classified Map")
+            final_class = refined if ml_refinement_on else classified
+            
+            # Map classes to Hex Colors for Folium
+            cmap_hex = {
+                0: "#00000000", 
+                1: "#2ca02c",   
+                2: "#1f77b4",   
+                3: "#d62728",   
+                4: "#a0522d"    
+            }
+            
+            with st.spinner("Rendering interactive map..."):
+                m = generate_interactive_map(final_class, ref_transform, ref_crs, cmap_hex)
+                st_folium(m, use_container_width=True, height=600, returned_objects=[])
 
             if st.checkbox("Show Low Confidence Areas"):
                 st.subheader("⚠️ Confidence Map")
@@ -386,28 +410,54 @@ if analysis_mode == "Single Image Analysis":
                     mime="image/tiff"
                 )
 
+        # --- Prepare Visualizations (Masking Anomalies) ---
+        final_class = refined if ml_refinement_on else classified
+        
+        veg_vis = selected_veg.copy()
+        veg_vis[final_class == 2] = np.nan # Hide water from Veg map
+        
+        ndbi_vis = ndbi.copy()
+        ndbi_vis[final_class == 2] = np.nan # Hide water from Urban map
+        
+        water_vis = selected_water.copy()
+        # Fix the deep ocean anomaly (negative MNDWI) for visualization purposes
+        anomaly_mask = (final_class == 2) & (water_vis < 0)
+        valid_water = water_vis[(final_class == 2) & (water_vis > 0)]
+        if len(valid_water) > 0:
+            water_vis[anomaly_mask] = np.percentile(valid_water, 90)
+
+        def plot_index(ax, arr, cmap_name):
+            valid = arr[~np.isnan(arr)]
+            if len(valid) == 0: return
+            vmin, vmax = np.percentile(valid, [5, 95]) # Tighter percentiles for higher contrast
+            ax.imshow(arr, cmap=cmap_name, vmin=vmin, vmax=vmax)
+            ax.axis('off')
+
         st.markdown("---")
         st.subheader("3. Spectral Indices")
         idx1, idx2, idx3 = st.columns(3)
         with idx1:
             st.write(f"**{veg_index} (Vegetation)**")
             fig_n, ax_n = plt.subplots()
-            ax_n.imshow(selected_veg, cmap='RdYlGn', vmin=-1.0, vmax=1.0)
-            ax_n.axis('off')
+            fig_n.patch.set_alpha(0.0)
+            ax_n.patch.set_alpha(0.0)
+            plot_index(ax_n, veg_vis, 'RdYlGn')
             st.pyplot(fig_n)
             plt.close(fig_n)
         with idx2:
             st.write(f"**{water_index} (Water)**")
             fig_w, ax_w = plt.subplots()
-            ax_w.imshow(selected_water, cmap='Blues', vmin=-1.0, vmax=1.0)
-            ax_w.axis('off')
+            fig_w.patch.set_alpha(0.0)
+            ax_w.patch.set_alpha(0.0)
+            plot_index(ax_w, water_vis, 'Blues') # Kept as Blues since we use Red-Blue for water
             st.pyplot(fig_w)
             plt.close(fig_w)
         with idx3:
             st.write("**NDBI (Urban)**")
             fig_b, ax_b = plt.subplots()
-            ax_b.imshow(ndbi, cmap='Oranges', vmin=-1.0, vmax=1.0)
-            ax_b.axis('off')
+            fig_b.patch.set_alpha(0.0)
+            ax_b.patch.set_alpha(0.0)
+            plot_index(ax_b, ndbi_vis, 'Greys') # Concrete/Asphalt theme for Urban
             st.pyplot(fig_b)
             plt.close(fig_b)
 
@@ -418,20 +468,26 @@ elif analysis_mode == "Time-Series Change Detection":
     t_past, t_recent = st.tabs(["Past (Set A)", "Recent (Set B)"])
 
     with t_past:
-        pa_col1, pa_col2, pa_col3, pa_col4, pa_col5 = st.columns(5)
-        p_blue_f  = pa_col1.file_uploader("Past BLUE",   type=['tif', 'tiff'])
-        p_green_f = pa_col2.file_uploader("Past GREEN", type=['tif', 'tiff'])
-        p_red_f   = pa_col3.file_uploader("Past RED",   type=['tif', 'tiff'])
-        p_nir_f   = pa_col4.file_uploader("Past NIR",   type=['tif', 'tiff'])
-        p_swir_f  = pa_col5.file_uploader("Past SWIR",  type=['tif', 'tiff'])
+        pa_col1, pa_col2, pa_col3 = st.columns(3)
+        p_blue_f  = pa_col1.file_uploader("Past BLUE (B2)",   type=['tif', 'tiff'])
+        p_green_f = pa_col2.file_uploader("Past GREEN (B3)", type=['tif', 'tiff'])
+        p_red_f   = pa_col3.file_uploader("Past RED (B4)",   type=['tif', 'tiff'])
+        
+        pa_col4, pa_col5, pa_col6 = st.columns(3)
+        p_nir_f   = pa_col4.file_uploader("Past NIR (B5)",   type=['tif', 'tiff'])
+        p_swir_f  = pa_col5.file_uploader("Past SWIR (B6)",  type=['tif', 'tiff'])
+        p_gt_f    = pa_col6.file_uploader("Past Ground Truth (Optional)", type=['tif', 'tiff'])
 
     with t_recent:
-        re_col1, re_col2, re_col3, re_col4, re_col5 = st.columns(5)
-        r_blue_f  = re_col1.file_uploader("Recent BLUE",   type=['tif', 'tiff'])
-        r_green_f = re_col2.file_uploader("Recent GREEN", type=['tif', 'tiff'])
-        r_red_f   = re_col3.file_uploader("Recent RED",   type=['tif', 'tiff'])
-        r_nir_f   = re_col4.file_uploader("Recent NIR",   type=['tif', 'tiff'])
-        r_swir_f  = re_col5.file_uploader("Recent SWIR",  type=['tif', 'tiff'])
+        re_col1, re_col2, re_col3 = st.columns(3)
+        r_blue_f  = re_col1.file_uploader("Recent BLUE (B2)",   type=['tif', 'tiff'])
+        r_green_f = re_col2.file_uploader("Recent GREEN (B3)", type=['tif', 'tiff'])
+        r_red_f   = re_col3.file_uploader("Recent RED (B4)",   type=['tif', 'tiff'])
+        
+        re_col4, re_col5, re_col6 = st.columns(3)
+        r_nir_f   = re_col4.file_uploader("Recent NIR (B5)",   type=['tif', 'tiff'])
+        r_swir_f  = re_col5.file_uploader("Recent SWIR (B6)",  type=['tif', 'tiff'])
+        r_gt_f    = re_col6.file_uploader("Recent Ground Truth (Optional)", type=['tif', 'tiff'])
 
     if (p_blue_f and p_green_f and p_red_f and p_nir_f and p_swir_f and
             r_blue_f and r_green_f and r_red_f and r_nir_f and r_swir_f):
@@ -488,13 +544,10 @@ elif analysis_mode == "Time-Series Change Detection":
         u_change = r_stats["Urban %"] - p_stats["Urban %"]
         with c3: st.metric("Urban Change",       f"{u_change:.2f}%",                      delta=u_change)
 
-        st.subheader("🗺️ Change Detection Heatmap (NDVI Delta)")
-        fig_diff, ax_diff = plt.subplots(figsize=(10, 5))
-        im_diff = ax_diff.imshow(diff_map, cmap='RdYlGn', vmin=-0.5, vmax=0.5)
-        plt.colorbar(im_diff, label="Loss (−) vs Gain (+)")
-        ax_diff.axis('off')
-        st.pyplot(fig_diff)
-        plt.close(fig_diff)
+        st.subheader("🗺️ Interactive Change Detection Heatmap (NDVI Delta)")
+        with st.spinner("Rendering interactive difference map..."):
+            m_diff = generate_continuous_map(diff_map, ref_transform, ref_crs, cmap_name='RdYlGn', vmin=-0.3, vmax=0.3, opacity=0.85)
+            st_folium(m_diff, use_container_width=True, height=600, returned_objects=[])
 
         st.subheader("💡 Change Insights")
         for ci in c_insights:
